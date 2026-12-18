@@ -2,7 +2,7 @@
 <html lang="ca">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Ruta i Zona de Baixes Emissions (ZBE) — Barcelona</title>
 
 <!-- Instal·lable com a app (Android / iOS / Windows) -->
@@ -128,14 +128,16 @@
   <div id="panel">
     <div class="card">
       <h2>Ruta</h2>
-      <label for="origin">Origen</label>
-      <div class="input-row">
-        <input type="text" id="origin" placeholder="Ex: Plaça Catalunya, Barcelona">
-        <button type="button" id="geoBtn" class="geo-btn" title="Fes servir la meva ubicació actual">📍</button>
-      </div>
-      <label for="dest">Destí</label>
-      <input type="text" id="dest" placeholder="Ex: Camp Nou, Barcelona">
-      <button id="calcBtn">Calcula ruta</button>
+      <form id="routeForm">
+        <label for="origin">Origen</label>
+        <div class="input-row">
+          <input type="text" id="origin" name="origin" placeholder="Ex: Plaça Catalunya, Barcelona" autocomplete="off" autocapitalize="sentences" inputmode="text" enterkeyhint="next">
+          <button type="button" id="geoBtn" class="geo-btn" title="Fes servir la meva ubicació actual">📍</button>
+        </div>
+        <label for="dest">Destí</label>
+        <input type="text" id="dest" name="dest" placeholder="Ex: Camp Nou, Barcelona" autocomplete="off" autocapitalize="sentences" inputmode="text" enterkeyhint="go">
+        <button type="submit" id="calcBtn">Calcula ruta</button>
+      </form>
       <div id="status"></div>
     </div>
 
@@ -1027,6 +1029,7 @@ const resultBox = document.getElementById('resultBox');
 const routeNoteEl = document.getElementById('routeNote');
 const cameraListEl = document.getElementById('cameraList');
 const calcBtn = document.getElementById('calcBtn');
+const routeForm = document.getElementById('routeForm');
 const geoBtn = document.getElementById('geoBtn');
 const exportKmlBtn = document.getElementById('exportKmlBtn');
 const refreshCamerasBtn = document.getElementById('refreshCamerasBtn');
@@ -1311,11 +1314,38 @@ function buildDeVariant(q) {
   return m ? `${m[1]} de ${m[2]}` : null;
 }
 
+// Nominatim (servidor públic d'OSM) limita l'ús a 1 petició/s com a màxim.
+// Abans es disparaven fins a ~8 cerques en paral·lel per "Calcula ruta", cosa
+// que salta aquest límit i pot acabar en errors 429 o bloqueig d'IP. Aquesta
+// cua serialitza totes les peticions a Nominatim i hi deixa ≥1 s entremig.
+const throttleNominatim = (() => {
+  let last = 0;
+  let chain = Promise.resolve();
+  return (fn) => {
+    const run = chain.then(async () => {
+      const wait = 1000 - (Date.now() - last);
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      last = Date.now();
+      return fn();
+    });
+    chain = run.catch(() => {}); // la cua continua encara que una crida falli
+    return run;
+  };
+})();
+
 async function nominatimSearch(q, bounded) {
   const boundedParams = bounded ? `&viewbox=${BCN_METRO_VIEWBOX}&bounded=1` : '';
   const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=6${boundedParams}&q=${encodeURIComponent(q)}`;
-  const res = await fetch(url, { headers: { 'Accept-Language': 'ca,es' } });
-  return res.json();
+  return throttleNominatim(async () => {
+    const res = await fetch(url, { headers: { 'Accept-Language': 'ca,es' } });
+    if (!res.ok) {
+      if (res.status === 429 || res.status === 503) {
+        throw new Error('El servei de cerca d\'adreces està saturat ara mateix; torna-ho a provar d\'aquí a un moment.');
+      }
+      return []; // altres errors: aquesta cerca no aporta resultats
+    }
+    return res.json();
+  });
 }
 
 // Extreu un possible número de carrer del text escrit ("Trinxant 95" -> "95").
@@ -1326,16 +1356,23 @@ function extractHouseNumber(q) {
 
 async function geocode(query) {
   const variant = buildDeVariant(query);
-  const queries = variant ? [query, variant] : [query];
   // Cerca acotada a l'àrea metropolitana (per als casos ambigus dins BCN) i
-  // sense acotar (per a llocs reals fora, com un poble d'una altra comarca)
-  // en paral·lel; després es decideix quin resultat és el bo.
-  const results = await Promise.all([
-    ...queries.map((q) => nominatimSearch(q, true)),
-    ...queries.map((q) => nominatimSearch(q, false)),
-  ]);
+  // sense acotar (per a llocs reals fora, com un poble d'una altra comarca);
+  // després es decideix quin resultat és el bo. Com que les peticions a
+  // Nominatim van per cua (≥1 s entremig), la variant amb "de" només es prova
+  // si la consulta tal qual no ha trobat res, per no multiplicar les crides.
+  let flat = (await Promise.all([
+    nominatimSearch(query, true),
+    nominatimSearch(query, false),
+  ])).flat();
+  if (!flat.length && variant) {
+    flat = (await Promise.all([
+      nominatimSearch(variant, true),
+      nominatimSearch(variant, false),
+    ])).flat();
+  }
   const seen = new Set();
-  const hits = results.flat().filter((h) => {
+  const hits = flat.filter((h) => {
     if (seen.has(h.place_id)) return false;
     seen.add(h.place_id);
     return true;
@@ -1381,17 +1418,47 @@ async function geocode(query) {
 // Consulta a OSRM. `points` és la llista de punts pels quals ha de passar la
 // ruta (origen, ancoratges opcionals, destí). continue_straight=false evita
 // que un punt de pas forci un canvi de sentit absurd just en arribar-hi.
+// El servidor públic d'OSRM és de demostració i no tolera ràfegues grans de
+// peticions. La cerca de voltes/càmeres pot arribar a demanar moltes rutes;
+// aquesta porta limita quantes consultes hi ha en marxa alhora (la resta
+// esperen torn) per no saturar-lo ni rebre errors 429.
+const osrmGate = (() => {
+  const MAX = 4;
+  let active = 0;
+  const queue = [];
+  function release() {
+    active--;
+    const next = queue.shift();
+    if (next) { active++; next(); }
+  }
+  return function acquire() {
+    if (active < MAX) { active++; return Promise.resolve(release); }
+    return new Promise((res) => queue.push(() => res(release)));
+  };
+})();
+
 async function osrmRoute(points, { alternatives = false } = {}) {
   const coords = points.map((p) => `${p.lon},${p.lat}`).join(';');
   const url = `https://router.project-osrm.org/route/v1/driving/${coords}`
     + `?overview=full&geometries=geojson&continue_straight=false`
     + (alternatives ? '&alternatives=true' : '');
-  const res = await fetch(url);
-  const data = await res.json();
-  if (data.code !== 'Ok' || !data.routes || !data.routes.length) {
-    throw new Error('No s\'ha pogut calcular la ruta');
+  const release = await osrmGate();
+  try {
+    const res = await fetch(url);
+    if (!res.ok) {
+      if (res.status === 429 || res.status === 503) {
+        throw new Error('El servei de rutes està saturat ara mateix; torna-ho a provar d\'aquí a un moment.');
+      }
+      throw new Error('No s\'ha pogut calcular la ruta');
+    }
+    const data = await res.json();
+    if (data.code !== 'Ok' || !data.routes || !data.routes.length) {
+      throw new Error('No s\'ha pogut calcular la ruta');
+    }
+    return data; // {routes: [...], waypoints: [...]}
+  } finally {
+    release();
   }
-  return data; // {routes: [...], waypoints: [...]}
 }
 
 const CAMERA_RADI_M = 40;
@@ -2046,7 +2113,8 @@ function geocodeWarning(a, b) {
   return '';
 }
 
-calcBtn.addEventListener('click', async () => {
+routeForm.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
   const originQ = originInput.value.trim();
   const destQ = destInput.value.trim();
   if ((!originQ && !originOverride) || !destQ) { setStatus('Omple origen i destí.'); return; }
