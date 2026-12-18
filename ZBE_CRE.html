@@ -1813,16 +1813,24 @@ function renderResult({ mode, chosen, fastest, originInside, destInside, cameras
     // es veuen exactament igual des de la pantalla.
     const noms = new Set(cameraSearch.inevitables.map((c) => c.name));
     const alsExtrems = chosen.nearCameras.filter((c) => noms.has(c.name));
-    let motiu = '';
-    if (alsExtrems.length === chosen.nearCameras.length && alsExtrems.length) {
-      motiu = `<p class="camera-note">${alsExtrems.length === 1 ? 'Aquest punt és' : 'Aquests punts són'} a tocar de l'origen o del destí: la ruta hi ha de començar o acabar igualment, així que cap desviament ho evita.</p>`;
-    } else if (cameraSearch.intentat) {
-      motiu = '<p class="camera-note">S\'han provat desviaments a banda i banda de la ruta i cap evita aquests punts sense allargar el trajecte molt més del compte. Sol passar als accessos i als nusos, que és on es posen les càmeres.</p>';
+    const evitables = chosen.nearCameras.filter((c) => !noms.has(c.name));
+    // Hi pot haver els dos casos alhora: una càmera a tocar de l'origen o el
+    // destí (que la ruta no pot evitar de cap manera) i, més enllà, una altra
+    // que s'ha provat d'esquivar sense èxit. Si es mostra un sol motiu, el punt
+    // de l'extrem sembla un intent fallit quan en realitat no té solució. Per
+    // això cada punt d'un extrem es marca a la llista i es dona cada motiu pel
+    // seu compte.
+    const notes = [];
+    if (alsExtrems.length) {
+      notes.push(`<p class="camera-note">${alsExtrems.length === 1 ? 'El punt marcat <b>· a tocar de l\'origen o del destí</b> és' : 'Els punts marcats <b>· a tocar de l\'origen o del destí</b> són'} just on comença o acaba el trajecte: la ruta hi ha de passar igualment, així que cap desviament ${alsExtrems.length === 1 ? 'el' : 'els'} pot evitar.</p>`);
+    }
+    if (evitables.length && cameraSearch.intentat) {
+      notes.push(`<p class="camera-note">S'han provat desviaments a banda i banda de la ruta i cap evita ${alsExtrems.length ? 'la resta de punts' : 'aquests punts'} sense allargar el trajecte molt més del compte. Sol passar als accessos i als nusos, que és on es posen les càmeres.</p>`);
     }
     cameraListEl.innerHTML = apartada
       + `<b>Punts de càmera coneguts que queden a prop de la ruta (&le;${CAMERA_RADI_M} m):</b>`
-      + `<ul>${chosen.nearCameras.map(c => `<li>${c.name} <span class="camera-dist">a ${Math.round(c.dist)} m</span></li>`).join('')}</ul>`
-      + motiu + avis;
+      + `<ul>${chosen.nearCameras.map(c => `<li>${c.name} <span class="camera-dist">a ${Math.round(c.dist)} m</span>${noms.has(c.name) ? ' <span class="camera-dist">· a tocar de l\'origen o del destí</span>' : ''}</li>`).join('')}</ul>`
+      + notes.join('') + avis;
   } else {
     cameraListEl.innerHTML = apartada
       + `<b>Cap punt de càmera conegut a prop de la ruta.</b>`
