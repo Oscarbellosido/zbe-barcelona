@@ -146,7 +146,9 @@
       <div id="cameraList"></div>
       <div id="navButtons" hidden>
         <button type="button" id="openGmaps" class="nav-btn">🗺️ Obre a Google Maps</button>
-        <p class="nav-note">La ruta que hi veuràs és <b>aproximada</b>: Google Maps la recalcula. S'hi posen punts de pas als girs del nostre traçat perquè el segueixi al màxim, però té un límit de parades i no es pot clavar del tot. Per al traçat exacte caldria un GPX i una app de tracks.</p>
+        <button type="button" id="exportGpx" class="nav-btn">📥 Baixa GPX (ruta exacta)</button>
+        <button type="button" id="shareRoute" class="nav-btn" hidden>🔗 Comparteix</button>
+        <p class="nav-note"><b>Google Maps</b> recalcula la ruta: s'hi posen punts de pas als girs perquè la segueixi al màxim, però no la clava del tot. El <b>GPX</b> és el traçat <b>exacte</b> —obre'l amb una app de tracks (p. ex. OsmAnd) perquè el segueixi sense refer-lo.</p>
       </div>
     </div>
 
@@ -1890,6 +1892,11 @@ let navRoute = null; // { a, b, geometry }
 
 const navButtonsEl = document.getElementById("navButtons");
 const openGmapsBtn = document.getElementById("openGmaps");
+const exportGpxBtn = document.getElementById("exportGpx");
+const shareRouteBtn = document.getElementById("shareRoute");
+// El botó de compartir només té sentit si el navegador té l'API de compartir
+// (sobretot al mòbil); si no, es queda amagat.
+const canShare = typeof navigator !== "undefined" && !!navigator.share;
 
 // Punts de pas repartits per distància al llarg del traçat. Google Maps
 // n'accepta un nombre limitat a l'enllaç, així que se'n prenen uns quants.
@@ -1945,17 +1952,60 @@ function sampleWaypoints(coords, n) {
 function updateNavButtons(route) {
   navRoute = route;
   navButtonsEl.hidden = !route;
+  shareRouteBtn.hidden = !route || !canShare;
 }
 
-openGmapsBtn.addEventListener("click", () => {
-  if (!navRoute) return;
-  const { a, b, geometry } = navRoute;
+function gmapsUrl(route) {
+  const { a, b, geometry } = route;
   const wps = sampleWaypoints(geometry.coordinates, NAV_MAX_WAYPOINTS)
     .map((c) => `${c[1]},${c[0]}`).join("|");
   let url = "https://www.google.com/maps/dir/?api=1"
     + `&origin=${a.lat},${a.lon}&destination=${b.lat},${b.lon}&travelmode=driving`;
   if (wps) url += `&waypoints=${encodeURIComponent(wps).replace(/%2C/g, ",").replace(/%7C/g, "|")}`;
-  window.open(url, "_blank");
+  return url;
+}
+
+openGmapsBtn.addEventListener("click", () => {
+  if (navRoute) window.open(gmapsUrl(navRoute), "_blank");
+});
+
+// Exportació GPX: a diferència de l'enllaç a Google Maps, el GPX porta el
+// traçat SENCER (tots els punts de la ruta), així que una app que segueixi
+// traces (OsmAnd...) el reprodueix exacte, sense recalcular-lo. És l'única
+// manera de garantir que es respecta el camí anti-càmera/ZBE.
+function buildGpx(route) {
+  const pts = route.geometry.coordinates
+    .map((c) => `    <trkpt lat="${c[1].toFixed(6)}" lon="${c[0].toFixed(6)}"></trkpt>`)
+    .join("\n");
+  const nom = `Ruta ZBE ${new Date().toLocaleDateString("ca-ES")}`;
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="Ruta ZBE Barcelona" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata><name>${nom}</name></metadata>
+  <trk><name>${nom}</name><trkseg>
+${pts}
+  </trkseg></trk>
+</gpx>`;
+}
+
+exportGpxBtn.addEventListener("click", () => {
+  if (!navRoute) return;
+  const blob = new Blob([buildGpx(navRoute)], { type: "application/gpx+xml" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "ruta-zbe-barcelona.gpx";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+});
+
+// Compartir: envia l'enllaç de Google Maps amb el menú del sistema (mòbil).
+shareRouteBtn.addEventListener("click", async () => {
+  if (!navRoute) return;
+  try {
+    await navigator.share({ title: "Ruta ZBE Barcelona", url: gmapsUrl(navRoute) });
+  } catch (e) { /* l'usuari ha cancel·lat o ha fallat: res a fer */ }
 });
 
 function drawRoutes(chosen, fastest) {
@@ -2078,6 +2128,7 @@ calcBtn.addEventListener('click', async () => {
     updateNavButtons({ a, b, geometry: chosen.geometry });
     renderResult({ mode, chosen, fastest, originInside, destInside, camerasAvoided, cameraSearch });
     setStatus(`Origen: ${shortLabel(a.label)} → Destí: ${shortLabel(b.label)}` + geocodeWarning(a, b));
+    saveLastAddresses(originQ, destQ);
   } catch (err) {
     setStatus('Error: ' + err.message);
   } finally {
@@ -2102,7 +2153,7 @@ Promise.all([loadZBE(), loadCameras()])
 // sw.js. Es mostra a "Llegenda i dades" perquè, quan una cosa no funciona com
 // s'espera, es pugui saber d'un cop d'ull si el que s'està executant és la
 // versió nova o una còpia guardada del service worker.
-const APP_VERSION = '2026-09-09 · v12';
+const APP_VERSION = '2026-12-18 · v13';
 document.getElementById('appVersion').textContent = APP_VERSION;
 
 // Registre del service worker: només té sentit servit per http(s)/localhost;
@@ -2150,6 +2201,23 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
 
 // Pantalla d'explicació la primera vegada que s'obre l'app (i sempre
 // disponible des del botó "?" de la capçalera).
+// Recorda les últimes adreces escrites perquè no s'hagin de reescriure. Només
+// es desa el text dels camps (no la geolocalització, que és puntual).
+const LAST_ORIGIN_KEY = 'zbeLastOrigin';
+const LAST_DEST_KEY = 'zbeLastDest';
+function saveLastAddresses(originQ, destQ) {
+  try {
+    if (originQ && !/📍/.test(originQ)) localStorage.setItem(LAST_ORIGIN_KEY, originQ);
+    if (destQ) localStorage.setItem(LAST_DEST_KEY, destQ);
+  } catch (e) { /* localStorage no disponible: no passa res */ }
+}
+try {
+  const lo = localStorage.getItem(LAST_ORIGIN_KEY);
+  const ld = localStorage.getItem(LAST_DEST_KEY);
+  if (lo && !originInput.value) originInput.value = lo;
+  if (ld && !destInput.value) destInput.value = ld;
+} catch (e) { /* ignora */ }
+
 const ONBOARDING_KEY = 'zbeCreOnboardingSeen';
 const onboardingEl = document.getElementById('onboarding');
 const helpBtn = document.getElementById('helpBtn');
