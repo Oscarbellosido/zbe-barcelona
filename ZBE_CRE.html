@@ -86,6 +86,15 @@
   .onboarding-card ol { margin: 0 0 18px; padding-left: 20px; font-size: 14px; line-height: 1.6; color: #333; }
   .onboarding-card li { margin-bottom: 10px; }
   .onboarding-card button { background: #1a73e8; }
+
+  .ac-wrap { position: relative; display: block; }
+  .input-row .ac-wrap { flex: 1 1 auto; min-width: 0; }
+  .ac-wrap input[type=text] { margin-bottom: 0; }
+  .ac-list { position: absolute; left: 0; right: 0; top: calc(100% + 2px); z-index: 1200; margin: 0; padding: 4px 0; list-style: none; background: #fff; border: 1px solid #c7cbd1; border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.14); max-height: 240px; overflow-y: auto; display: none; }
+  .ac-list.show { display: block; }
+  .ac-item { padding: 8px 10px; font-size: 13px; line-height: 1.3; cursor: pointer; }
+  .ac-item.active, .ac-item:hover { background: #eef1f5; }
+  .ac-item small { display: block; color: #888; font-size: 11px; margin-top: 1px; }
 </style>
 </head>
 <body>
@@ -131,11 +140,17 @@
       <form id="routeForm">
         <label for="origin">Origen</label>
         <div class="input-row">
-          <input type="text" id="origin" name="origin" placeholder="Ex: Plaça Catalunya, Barcelona" autocomplete="off" autocapitalize="sentences" inputmode="text" enterkeyhint="next">
+          <div class="ac-wrap">
+            <input type="text" id="origin" name="origin" placeholder="Ex: Plaça Catalunya, Barcelona" autocomplete="off" autocapitalize="sentences" inputmode="text" enterkeyhint="next" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="origin-ac">
+            <ul class="ac-list" id="origin-ac" role="listbox"></ul>
+          </div>
           <button type="button" id="geoBtn" class="geo-btn" title="Fes servir la meva ubicació actual">📍</button>
         </div>
         <label for="dest">Destí</label>
-        <input type="text" id="dest" name="dest" placeholder="Ex: Camp Nou, Barcelona" autocomplete="off" autocapitalize="sentences" inputmode="text" enterkeyhint="go">
+        <div class="ac-wrap">
+          <input type="text" id="dest" name="dest" placeholder="Ex: Camp Nou, Barcelona" autocomplete="off" autocapitalize="sentences" inputmode="text" enterkeyhint="go" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="dest-ac">
+          <ul class="ac-list" id="dest-ac" role="listbox"></ul>
+        </div>
         <button type="submit" id="calcBtn">Calcula ruta</button>
       </form>
       <div id="status"></div>
@@ -1952,6 +1967,82 @@ geoBtn.addEventListener('click', () => {
 
 originInput.addEventListener('input', () => { originOverride = null; });
 
+// -----------------------------------------------------------------------
+// Autocompletat d'adreces (millora 4)
+// -----------------------------------------------------------------------
+// Quan es tria un suggeriment, en guardem les coordenades exactes perquè
+// "Calcula ruta" les faci servir directament, sense tornar a geocodificar.
+let originPick = null; // { lat, lon, label, exact, q }
+let destPick = null;
+
+function attachAutocomplete(input, listEl, getPick, setPick) {
+  let items = [];
+  let active = -1;
+  let timer = null;
+  let lastQ = '';
+
+  function close() {
+    listEl.classList.remove('show');
+    listEl.innerHTML = '';
+    input.setAttribute('aria-expanded', 'false');
+    items = []; active = -1;
+  }
+  function render(results) {
+    items = results;
+    active = -1;
+    listEl.innerHTML = results.map((r, i) =>
+      `<li class="ac-item" role="option" data-i="${i}">${escapeHtml(pickLabel(r.display_name))}<small>${escapeHtml(r.display_name)}</small></li>`
+    ).join('');
+    const show = results.length > 0;
+    listEl.classList.toggle('show', show);
+    input.setAttribute('aria-expanded', show ? 'true' : 'false');
+  }
+  function choose(r) {
+    if (!r) return;
+    input.value = pickLabel(r.display_name);
+    setPick({ lat: parseFloat(r.lat), lon: parseFloat(r.lon), label: r.display_name, exact: true, q: input.value.trim() });
+    close();
+  }
+  function updateActive() {
+    [...listEl.children].forEach((c, i) => c.classList.toggle('active', i === active));
+    if (active >= 0 && listEl.children[active]) listEl.children[active].scrollIntoView({ block: 'nearest' });
+  }
+
+  input.addEventListener('input', () => {
+    setPick(null); // l'usuari edita: el punt triat ja no val
+    const q = input.value.trim();
+    if (timer) clearTimeout(timer);
+    if (q.length < 4) { close(); return; }
+    timer = setTimeout(async () => {
+      if (q === lastQ) return;
+      lastQ = q;
+      try {
+        const res = await nominatimSearch(q, true);
+        if (input.value.trim() !== q) return; // s'ha seguit escrivint: descarta
+        render((res || []).slice(0, 6));
+      } catch (e) { close(); }
+    }, 400);
+  });
+  input.addEventListener('keydown', (ev) => {
+    if (!listEl.classList.contains('show') || !items.length) return;
+    if (ev.key === 'ArrowDown') { ev.preventDefault(); active = Math.min(active + 1, items.length - 1); updateActive(); }
+    else if (ev.key === 'ArrowUp') { ev.preventDefault(); active = Math.max(active - 1, 0); updateActive(); }
+    else if (ev.key === 'Enter') { if (active >= 0) { ev.preventDefault(); choose(items[active]); } }
+    else if (ev.key === 'Escape') { close(); }
+  });
+  // mousedown (no click) perquè la selecció no es perdi pel blur de l'input.
+  listEl.addEventListener('mousedown', (ev) => {
+    const li = ev.target.closest('.ac-item');
+    if (!li) return;
+    ev.preventDefault();
+    choose(items[Number(li.dataset.i)]);
+  });
+  input.addEventListener('blur', () => setTimeout(close, 150));
+}
+
+attachAutocomplete(originInput, document.getElementById('origin-ac'), () => originPick, (v) => { originPick = v; });
+attachAutocomplete(destInput, document.getElementById('dest-ac'), () => destPick, (v) => { destPick = v; });
+
 // Ruta actual per al botó "Obre a Google Maps". Google Maps no accepta una
 // geometria sencera, però sí uns quants punts de pas, amb què s'aproxima el
 // nostre traçat (i, de retruc, s'esquiven la major part de càmeres).
@@ -2019,7 +2110,27 @@ function sampleWaypoints(coords, n) {
 function updateNavButtons(route) {
   navRoute = route;
   navButtonsEl.hidden = !route;
-  shareRouteBtn.hidden = !route || !canShare;
+  // El botó de compartir sempre és disponible quan hi ha ruta: si el navegador
+  // no té l'API de compartir del sistema, es copia l'enllaç al porta-retalls.
+  shareRouteBtn.hidden = !route;
+}
+
+// Darrera consulta (text escrit), per construir un enllaç compartible que la
+// recuperi en obrir l'app. L'origen per geolocalització no es pot compartir.
+let lastQuery = { o: '', d: '' };
+
+function shareableAppUrl() {
+  const base = location.origin + location.pathname;
+  const params = new URLSearchParams();
+  if (lastQuery.o) params.set('o', lastQuery.o);
+  if (lastQuery.d) params.set('d', lastQuery.d);
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+// Guarda la consulta a l'URL (sense recarregar) perquè es pugui copiar/desar.
+function updateShareUrl() {
+  try { history.replaceState(null, '', shareableAppUrl()); } catch (e) { /* ignora */ }
 }
 
 function gmapsUrl(route) {
@@ -2067,12 +2178,24 @@ exportGpxBtn.addEventListener("click", () => {
   URL.revokeObjectURL(url);
 });
 
-// Compartir: envia l'enllaç de Google Maps amb el menú del sistema (mòbil).
+// Compartir: enllaç a aquesta app amb la consulta (origen/destí), perquè qui
+// el rebi l'obri amb la ruta ja carregada. Fa servir el menú de compartir del
+// sistema si n'hi ha (mòbil) i, si no, copia l'enllaç al porta-retalls.
 shareRouteBtn.addEventListener("click", async () => {
   if (!navRoute) return;
+  const url = shareableAppUrl();
+  if (canShare) {
+    try {
+      await navigator.share({ title: "Ruta ZBE Barcelona", url });
+      return;
+    } catch (e) { /* cancel·lat o fallit: provem de copiar */ }
+  }
   try {
-    await navigator.share({ title: "Ruta ZBE Barcelona", url: gmapsUrl(navRoute) });
-  } catch (e) { /* l'usuari ha cancel·lat o ha fallat: res a fer */ }
+    await navigator.clipboard.writeText(url);
+    setStatus('Enllaç de la ruta copiat al porta-retalls.');
+  } catch (e) {
+    setStatus('Enllaç de la ruta: ' + url);
+  }
 });
 
 function drawRoutes(chosen, fastest) {
@@ -2104,6 +2227,18 @@ function shortLabel(label) {
   return parts[0];
 }
 
+// Etiqueta curta però identificable (primeres parts de l'adreça) per posar al
+// camp quan es tria un suggeriment.
+function pickLabel(label) {
+  return String(label).split(',').map((s) => s.trim()).filter(Boolean).slice(0, 3).join(', ');
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+}
+
 function geocodeWarning(a, b) {
   if (a.exact === false && b.exact === false) {
     return ' ⚠ OpenStreetMap no té el número exacte ni per a l\'origen ni per al destí: els punts marquen només el carrer.';
@@ -2125,10 +2260,11 @@ routeForm.addEventListener('submit', async (ev) => {
   setStatus('Geocodificant adreces...');
 
   try {
-    const [a, b] = await Promise.all([
-      originOverride ? Promise.resolve(originOverride) : geocode(originQ),
-      geocode(destQ)
-    ]);
+    const originP = originOverride ? Promise.resolve(originOverride)
+      : (originPick && originPick.q === originQ) ? Promise.resolve(originPick)
+      : geocode(originQ);
+    const destP = (destPick && destPick.q === destQ) ? Promise.resolve(destPick) : geocode(destQ);
+    const [a, b] = await Promise.all([originP, destP]);
 
     setStatus('Calculant ruta...');
     const base = await osrmRoute([a, b], { alternatives: true });
@@ -2197,6 +2333,8 @@ routeForm.addEventListener('submit', async (ev) => {
     renderResult({ mode, chosen, fastest, originInside, destInside, camerasAvoided, cameraSearch });
     setStatus(`Origen: ${shortLabel(a.label)} → Destí: ${shortLabel(b.label)}` + geocodeWarning(a, b));
     saveLastAddresses(originQ, destQ);
+    lastQuery = { o: originOverride ? '' : originQ, d: destQ };
+    updateShareUrl();
   } catch (err) {
     setStatus('Error: ' + err.message);
   } finally {
@@ -2204,12 +2342,18 @@ routeForm.addEventListener('submit', async (ev) => {
   }
 });
 
+let autoCalcFromUrl = false; // s'activa si s'obre amb ?o=&d= (enllaç compartit)
+
 calcBtn.disabled = true;
 setStatus('Carregant el perímetre de la ZBE i les càmeres...');
 Promise.all([loadZBE(), loadCameras()])
   .then(() => {
     calcBtn.disabled = false;
     setStatus('');
+    // Enllaç compartit amb origen i destí: calcula la ruta tota sola.
+    if (autoCalcFromUrl && originInput.value.trim() && destInput.value.trim()) {
+      if (routeForm.requestSubmit) routeForm.requestSubmit(); else calcBtn.click();
+    }
     // Actualització automàtica de les càmeres en obrir l'app, en segon pla:
     // l'app ja és usable amb les dades incrustades i s'actualitza tota sola
     // quan arriben les de directe. Si no hi ha connexió, no passa res.
@@ -2221,7 +2365,7 @@ Promise.all([loadZBE(), loadCameras()])
 // sw.js. Es mostra a "Llegenda i dades" perquè, quan una cosa no funciona com
 // s'espera, es pugui saber d'un cop d'ull si el que s'està executant és la
 // versió nova o una còpia guardada del service worker.
-const APP_VERSION = '2026-12-18 · v13';
+const APP_VERSION = '2026-12-18 · v14';
 document.getElementById('appVersion').textContent = APP_VERSION;
 
 // Registre del service worker: només té sentit servit per http(s)/localhost;
@@ -2279,6 +2423,16 @@ function saveLastAddresses(originQ, destQ) {
     if (destQ) localStorage.setItem(LAST_DEST_KEY, destQ);
   } catch (e) { /* localStorage no disponible: no passa res */ }
 }
+// Els paràmetres de l'URL (enllaç compartit) tenen prioritat sobre les
+// últimes adreces desades.
+try {
+  const params = new URLSearchParams(location.search);
+  const po = params.get('o');
+  const pd = params.get('d');
+  if (po) originInput.value = po;
+  if (pd) destInput.value = pd;
+  if (po && pd) autoCalcFromUrl = true;
+} catch (e) { /* ignora */ }
 try {
   const lo = localStorage.getItem(LAST_ORIGIN_KEY);
   const ld = localStorage.getItem(LAST_DEST_KEY);
