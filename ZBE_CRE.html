@@ -165,7 +165,7 @@
         <button type="button" id="openGmaps" class="nav-btn">🗺️ Obre a Google Maps</button>
         <button type="button" id="exportGpx" class="nav-btn">📥 Baixa GPX (ruta exacta)</button>
         <button type="button" id="shareRoute" class="nav-btn" hidden>🔗 Comparteix</button>
-        <p class="nav-note"><b>Google Maps</b> recalcula la ruta: s'hi posen punts de pas als girs perquè la segueixi al màxim, però no la clava del tot. El <b>GPX</b> és el traçat <b>exacte</b> —obre'l amb una app de tracks (p. ex. OsmAnd) perquè el segueixi sense refer-lo.</p>
+        <p class="nav-note"><b>Google Maps</b> recalcula la ruta: s'hi posen punts de pas als girs perquè la segueixi al màxim, però no la clava del tot. El <b>GPX</b> és el traçat <b>exacte</b> —obre'l amb una app de tracks (p. ex. <a href="https://osmand.net/" target="_blank" rel="noopener">OsmAnd</a>) perquè el segueixi sense refer-lo. <a href="https://osmand.net/" target="_blank" rel="noopener">⬇ Instal·la OsmAnd (gratuïta)</a></p>
       </div>
     </div>
 
@@ -2365,7 +2365,7 @@ Promise.all([loadZBE(), loadCameras()])
 // sw.js. Es mostra a "Llegenda i dades" perquè, quan una cosa no funciona com
 // s'espera, es pugui saber d'un cop d'ull si el que s'està executant és la
 // versió nova o una còpia guardada del service worker.
-const APP_VERSION = '2026-12-18 · v14';
+const APP_VERSION = '2026-12-18 · v15';
 document.getElementById('appVersion').textContent = APP_VERSION;
 
 // Registre del service worker: només té sentit servit per http(s)/localhost;
