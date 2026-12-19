@@ -11,11 +11,13 @@ const dir = __dirname;
 const htmlPath = path.join(dir, 'ZBE_CRE.html');
 const zbe = fs.readFileSync(path.join(dir, 'zbe_ambit.geojson'), 'utf8');
 const cameras = fs.readFileSync(path.join(dir, 'cameras.json'), 'utf8');
+const rondes = fs.readFileSync(path.join(dir, 'rondes.json'), 'utf8');
 
 // JSON.parse + re-stringify per validar que tots dos fitxers són JSON vàlid
 // abans d'incrustar-los.
 JSON.parse(zbe);
 JSON.parse(cameras);
+JSON.parse(rondes);
 
 const html = fs.readFileSync(htmlPath, 'utf8');
 const marker = /<script id="embedded-data">[\s\S]*?<\/script>/;
@@ -23,7 +25,7 @@ if (!marker.test(html)) {
   throw new Error('No s\'ha trobat el <script id="embedded-data"> dins ZBE_CRE.html');
 }
 
-const replacement = `<script id="embedded-data">\nwindow.EMBEDDED_ZBE = ${zbe};\nwindow.EMBEDDED_CAMERAS = ${cameras};\n</script>`;
+const replacement = `<script id="embedded-data">\nwindow.EMBEDDED_ZBE = ${zbe};\nwindow.EMBEDDED_CAMERAS = ${cameras};\nwindow.EMBEDDED_RONDES = ${rondes};\n</script>`;
 const updated = html.replace(marker, replacement);
 fs.writeFileSync(htmlPath, updated, 'utf8');
 
