@@ -1768,30 +1768,33 @@ const RONDA_AVOID_CORREDOR_M = 2500;
 const RONDA_AVOID_MAX = 60;        // topall de cercles de ronda per petició
 const RONDA_AVOID_EXTREM_M = 120;  // no bloquejar la ronda just a l'origen/destí
 
-function rondaAvoidCircles(a, b) {
-  if (!rondaLinies.length) return [];
-  const segment = turf.lineString([[a.lon, a.lat], [b.lon, b.lat]]);
+// Cercles per bloquejar els trams de RONDA que una ruta concreta fa servir.
+// En comptes d'endevinar-ho des de la recta origen-destí (que no és per on
+// va la ruta), es recorre la geometria real i, allà on circula per una ronda
+// (onRonda), s'hi posa un cercle. Així se'n generen pocs i exactament on cal,
+// cosa que evita inflar la petició d'ORS.
+function rondaCirclesForRoute(coords, a, b) {
+  if (!rondaSegments.length || !coords || coords.length < 2) return [];
   const out = [];
-  for (const ln of rondaLinies) {
-    let acc = 0, lastEmit = -Infinity;
-    for (let i = 0; i < ln.length; i++) {
-      if (i > 0) acc += metersBetween(ln[i - 1], ln[i]);
-      const vora = (i === 0 || i === ln.length - 1);
-      if (!vora && acc - lastEmit < RONDA_AVOID_ESPAIAT_M) continue;
-      const p = ln[i];
-      lastEmit = acc;
-      const d = turf.pointToLineDistance(turf.point([p[0], p[1]]), segment, { units: 'meters' });
-      if (d > RONDA_AVOID_CORREDOR_M) continue;
+  let last = null;
+  for (let i = 0; i < coords.length - 1; i++) {
+    const A = coords[i], B = coords[i + 1];
+    const segLen = metersBetween(A, B);
+    const steps = Math.max(1, Math.ceil(segLen / 40));
+    for (let s = 0; s < steps; s++) {
+      const t = (s + 0.5) / steps;
+      const lon = A[0] + (B[0] - A[0]) * t, lat = A[1] + (B[1] - A[1]) * t;
+      if (!onRonda(lon, lat)) continue;
+      const p = [lon, lat];
       if (metersBetween(p, [a.lon, a.lat]) <= RONDA_AVOID_EXTREM_M) continue;
       if (metersBetween(p, [b.lon, b.lat]) <= RONDA_AVOID_EXTREM_M) continue;
-      out.push({ c: [p[0], p[1], RONDA_AVOID_RADI_M], d });
+      if (last && metersBetween(p, last) < RONDA_AVOID_ESPAIAT_M) continue;
+      out.push([lon, lat, RONDA_AVOID_RADI_M]);
+      last = p;
+      if (out.length >= RONDA_AVOID_MAX) return out;
     }
   }
-  // Si n'hi ha més del topall, es queden els més propers a la recta del
-  // trajecte (és on la ruta tocaria la ronda), per no gastar el pressupost
-  // cobrint trams de ronda lluny del camí.
-  out.sort((x, y) => x.d - y.d);
-  return out.slice(0, RONDA_AVOID_MAX).map((o) => o.c);
+  return out;
 }
 
 // Una crida a ORS amb una llista de cercles a evitar. Torna la ruta avaluada,
@@ -1823,18 +1826,22 @@ async function routeAvoidingCamerasORS(a, b, start, avoidRondes) {
   const corredor = cameras.filter((c) =>
     turf.pointToLineDistance(turf.point([c.lon, c.lat]), segment, { units: 'meters' }) <= CAMERA_AVOID_CORREDOR_M);
 
-  // Cercles de ronda (només en trajectes amb un extrem dins la ZBE).
-  const rondaCircles = avoidRondes ? rondaAvoidCircles(a, b) : [];
+  // Trams de ronda que fa servir la ruta ràpida de partida (només si un extrem
+  // és dins la ZBE). S'hi aniran afegint els de les rutes que torni ORS, si
+  // encara passen per alguna ronda.
+  let rondaCircles = avoidRondes ? rondaCirclesForRoute(start.geometry.coordinates, a, b) : [];
   if (!corredor.length && !rondaCircles.length) return { route: null, intentat: false, inevitables: [] };
 
   const distExtrem = (c) => Math.min(
     metersBetween([c.lon, c.lat], [a.lon, a.lat]),
     metersBetween([c.lon, c.lat], [b.lon, b.lat]));
 
-  let intentat = false, inevitables = [], lastErr = null;
-  // Escalat: primer evita càmeres + rondes, excloent cada cop més càmeres de
-  // prop dels extrems si ORS no troba ruta.
-  for (const extrem of CAM_ORS_EXTREM_STEPS_M) {
+  let intentat = false, inevitables = [], lastErr = null, extremIdx = 0;
+  // Cada volta: evita càmeres + els trams de ronda coneguts; si ORS falla,
+  // exclou més càmeres de prop dels extrems; si torna ruta però encara trepitja
+  // una ronda, s'hi afegeix aquell tram i es recalcula. Màxim 5 crides.
+  for (let iter = 0; iter < 5; iter++) {
+    const extrem = CAM_ORS_EXTREM_STEPS_M[Math.min(extremIdx, CAM_ORS_EXTREM_STEPS_M.length - 1)];
     const evitables = [], inev = [];
     for (const c of corredor) {
       if (distExtrem(c) <= extrem) { if (!inev.some((x) => x.name === c.name)) inev.push(c); }
@@ -1845,8 +1852,18 @@ async function routeAvoidingCamerasORS(a, b, start, avoidRondes) {
     if (!circles.length) return { route: null, intentat, inevitables };
     intentat = true;
     const r = await orsAvoidCall(a, b, circles);
-    if (r.route) return { route: r.route, intentat, inevitables };
-    lastErr = r.error;
+    if (!r.route) {
+      lastErr = r.error; extremIdx++;
+      if (extremIdx >= CAM_ORS_EXTREM_STEPS_M.length) break;
+      continue;
+    }
+    if (avoidRondes && rondaCircles.length < RONDA_AVOID_MAX) {
+      // La ruta que ha tornat, encara passa per alguna ronda nova?
+      const mes = rondaCirclesForRoute(r.route.geometry.coordinates, a, b).filter((nc) =>
+        !rondaCircles.some((ec) => metersBetween([ec[0], ec[1]], [nc[0], nc[1]]) < RONDA_AVOID_RADI_M));
+      if (mes.length) { rondaCircles = rondaCircles.concat(mes).slice(0, RONDA_AVOID_MAX); continue; }
+    }
+    return { route: r.route, intentat, inevitables };
   }
 
   // Si evitar les rondes ha fet impossible la ruta, un últim intent només amb
@@ -2492,7 +2509,7 @@ Promise.all([loadZBE(), loadRondes(), loadCameras()])
 // sw.js. Es mostra a "Llegenda i dades" perquè, quan una cosa no funciona com
 // s'espera, es pugui saber d'un cop d'ull si el que s'està executant és la
 // versió nova o una còpia guardada del service worker.
-const APP_VERSION = '2026-12-23 · v18';
+const APP_VERSION = '2026-12-23 · v19';
 document.getElementById('appVersion').textContent = APP_VERSION;
 
 // Registre del service worker: només té sentit servit per http(s)/localhost;
