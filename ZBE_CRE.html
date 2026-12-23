@@ -200,6 +200,7 @@
         <p><b>Perímetre de la ZBE:</b> font oficial, Àrea Metropolitana de Barcelona (IDEAMB), servei <code>zona_baixes_emissions</code>. Fiable i actualitzat.</p>
         <p><b>Punts de càmera (taronja):</b> ni l'Ajuntament ni l'AMB publiquen les coordenades exactes de les càmeres. Els 131 punts venen d'un mapa comunitari de Google My Maps mantingut per <a href="https://zbe-barcelona.com/faqs/mapa-camaras-zbe/" target="_blank">zbe-barcelona.com</a> — vegeu <code>build-cameras.js</code>. <b>No és una llista oficial</b>: pot faltar-hi algun punt, estar desplaçat respecte al pal exacte, o haver canviat. El que sí és fiable és si la ruta <b>entra dins el perímetre</b>, perquè la detecció real funciona en qualsevol punt d'accés o interior.</p>
         <p><b>Ruta que evita la ZBE:</b> per a cada ruta candidata es mesura quants metres queden <b>dins</b> del perímetre (mostreig cada 25 m), no només si el toca. Primer es miren les alternatives que ofereix OSRM; si totes hi entren i tant l'origen com el destí són fora, es demanen fins a 8 rutes més fent-les passar per punts de pas situats fora del perímetre, i es tria la més ràpida que no hi entri gens. Un marge de 250 m evita comptar com a "entrada" el fet de resseguir la vora. Si l'origen o el destí són dins la zona, no es busca res: cap ruta ho pot evitar.</p>
+        <p><b>No passar per les rondes (dins ciutat):</b> quan l'origen o el destí són dins la ZBE, la ruta evita circular per la Ronda de Dalt i la Ronda Litoral (on hi ha càmeres d'accés), fent-te anar per carrers. En trajectes de fora a fora de la ZBE, en canvi, sí que es poden fer servir per voltar la ciutat.</p>
         <p><b>Rondes excloses:</b> la Ronda de Dalt (B-20) i la Ronda Litoral (B-10) queden fora de la ZBE encara que el perímetre oficial les englobi. L'app no compta com a infracció els trams que circulen per aquestes rondes, de manera que es poden fer servir per voltar la ciutat sense que surti l'avís. (Geometria de les rondes: OpenStreetMap, ODbL.)</p>
         <p><b>Apartar la ruta de les càmeres:</b> si hi ha un servei de rutes amb zones prohibides configurat (openrouteservice, vegeu <code>cloudflare-worker/</code>), es demana una ruta que <b>eviti de debò</b> cada punt de càmera conegut, sense límit de temps: val més allargar el trajecte que passar per una càmera. Si aquest servei no està configurat, es fa servir un mètode de reserva amb OSRM que només prova desviaments locals i no ho garanteix. En tots dos casos, les càmeres a tocar de l'origen o del destí no es poden evitar: la ruta hi ha de començar o acabar.</p>
         <p><b>Fins on arriba això:</b> els 131 punts surten d'un mapa comunitari, no d'una font oficial — cap administració publica on són les càmeres. L'app només pot evitar els punts <i>coneguts</i>, i per això mai diu "ruta sense càmeres". A més, un cop dins la ZBE la sanció no depèn de passar per una càmera concreta. Si el que vols és no cometre la infracció, el que compta és l'etiqueta ambiental o una autorització, no el traçat.</p>
@@ -1143,12 +1144,14 @@ function metersBetween(a, b) {
 // ciutat— es marcaria com a infracció. Per això, en comptar l'exposició a la
 // ZBE, els punts que circulen pel corredor d'una ronda no es compten.
 let rondaSegments = [];   // [ax, ay, bx, by] en graus
+let rondaLinies = [];     // polilínies originals de les rondes
 const RONDA_CORRIDOR_M = 35;  // ample a cada costat de l'eix de la ronda
 const RONDA_BUF_DEG = 45 / (RADI_TERRA_M * GRAU); // marge del pre-filtre
 
 function setRondes(linies) {
+  rondaLinies = linies || [];
   rondaSegments = [];
-  for (const ln of linies || []) {
+  for (const ln of rondaLinies) {
     for (let i = 0; i < ln.length - 1; i++) rondaSegments.push([ln[i][0], ln[i][1], ln[i + 1][0], ln[i + 1][1]]);
   }
 }
@@ -1754,19 +1757,83 @@ function cameraAtEndpoint(cam, a, b) {
 // més, fins que en surti una. Així s'eviten tants radars com físicament es pot.
 const CAM_ORS_EXTREM_STEPS_M = [40, 120, 250, 500];
 
-async function routeAvoidingCamerasORS(a, b, start) {
+// Evitació de les rondes (B-10/B-20) quan l'origen o el destí són dins la ZBE:
+// es cobreix l'eix de la ronda, dins el corredor del trajecte, amb cercles
+// solapats que ORS tractarà com a zona prohibida. Radi gran i poc espaiats
+// perquè formin una barrera contínua. No s'hi posen a tocar de l'origen/destí
+// (no fos cas que en tanquessin la sortida).
+const RONDA_AVOID_RADI_M = 95;
+const RONDA_AVOID_ESPAIAT_M = 140;
+const RONDA_AVOID_CORREDOR_M = 2500;
+const RONDA_AVOID_MAX = 60;        // topall de cercles de ronda per petició
+const RONDA_AVOID_EXTREM_M = 120;  // no bloquejar la ronda just a l'origen/destí
+
+function rondaAvoidCircles(a, b) {
+  if (!rondaLinies.length) return [];
+  const segment = turf.lineString([[a.lon, a.lat], [b.lon, b.lat]]);
+  const out = [];
+  for (const ln of rondaLinies) {
+    let acc = 0, lastEmit = -Infinity;
+    for (let i = 0; i < ln.length; i++) {
+      if (i > 0) acc += metersBetween(ln[i - 1], ln[i]);
+      const vora = (i === 0 || i === ln.length - 1);
+      if (!vora && acc - lastEmit < RONDA_AVOID_ESPAIAT_M) continue;
+      const p = ln[i];
+      lastEmit = acc;
+      const d = turf.pointToLineDistance(turf.point([p[0], p[1]]), segment, { units: 'meters' });
+      if (d > RONDA_AVOID_CORREDOR_M) continue;
+      if (metersBetween(p, [a.lon, a.lat]) <= RONDA_AVOID_EXTREM_M) continue;
+      if (metersBetween(p, [b.lon, b.lat]) <= RONDA_AVOID_EXTREM_M) continue;
+      out.push({ c: [p[0], p[1], RONDA_AVOID_RADI_M], d });
+    }
+  }
+  // Si n'hi ha més del topall, es queden els més propers a la recta del
+  // trajecte (és on la ruta tocaria la ronda), per no gastar el pressupost
+  // cobrint trams de ronda lluny del camí.
+  out.sort((x, y) => x.d - y.d);
+  return out.slice(0, RONDA_AVOID_MAX).map((o) => o.c);
+}
+
+// Una crida a ORS amb una llista de cercles a evitar. Torna la ruta avaluada,
+// o { error } si ORS no en dóna cap.
+async function orsAvoidCall(a, b, circles) {
+  let data;
+  try {
+    const res = await fetch(CAMERA_AVOID_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ start: [a.lon, a.lat], end: [b.lon, b.lat], avoid_circles: circles }),
+    });
+    if (!res.ok) return { error: 'HTTP ' + res.status };
+    data = await res.json();
+  } catch (e) { return { error: e.message }; }
+  const feat = data && data.features && data.features[0];
+  const geom = feat && feat.geometry;
+  if (!geom || geom.type !== 'LineString' || !geom.coordinates || geom.coordinates.length < 2) {
+    return { error: 'resposta sense ruta' };
+  }
+  const summary = (feat.properties && feat.properties.summary) || {};
+  return { route: evaluateRoute({ geometry: geom, distance: summary.distance || 0, duration: summary.duration || 0 }) };
+}
+
+async function routeAvoidingCamerasORS(a, b, start, avoidRondes) {
   // Càmeres del corredor del trajecte (fins a CAMERA_AVOID_CORREDOR_M de la
   // recta origen-destí). Enviar-les totes inflaria la petició d'avoid_polygons.
   const segment = turf.lineString([[a.lon, a.lat], [b.lon, b.lat]]);
   const corredor = cameras.filter((c) =>
     turf.pointToLineDistance(turf.point([c.lon, c.lat]), segment, { units: 'meters' }) <= CAMERA_AVOID_CORREDOR_M);
-  if (!corredor.length) return { route: null, intentat: false, inevitables: [] };
+
+  // Cercles de ronda (només en trajectes amb un extrem dins la ZBE).
+  const rondaCircles = avoidRondes ? rondaAvoidCircles(a, b) : [];
+  if (!corredor.length && !rondaCircles.length) return { route: null, intentat: false, inevitables: [] };
 
   const distExtrem = (c) => Math.min(
     metersBetween([c.lon, c.lat], [a.lon, a.lat]),
     metersBetween([c.lon, c.lat], [b.lon, b.lat]));
 
   let intentat = false, inevitables = [], lastErr = null;
+  // Escalat: primer evita càmeres + rondes, excloent cada cop més càmeres de
+  // prop dels extrems si ORS no troba ruta.
   for (const extrem of CAM_ORS_EXTREM_STEPS_M) {
     const evitables = [], inev = [];
     for (const c of corredor) {
@@ -1774,33 +1841,23 @@ async function routeAvoidingCamerasORS(a, b, start) {
       else evitables.push(c);
     }
     inevitables = inev;
-    if (!evitables.length) return { route: null, intentat, inevitables };
+    const circles = evitables.map((c) => [c.lon, c.lat, CAMERA_AVOID_RADI_M]).concat(rondaCircles);
+    if (!circles.length) return { route: null, intentat, inevitables };
     intentat = true;
-    let data;
-    try {
-      const res = await fetch(CAMERA_AVOID_ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          start: [a.lon, a.lat],
-          end: [b.lon, b.lat],
-          avoid_circles: evitables.map((c) => [c.lon, c.lat, CAMERA_AVOID_RADI_M]),
-        }),
-      });
-      // !ok: sovint ORS no troba ruta perquè un radar a prop d'un extrem tanca
-      // el pas. Es reintenta excloent-ne més (el pas següent del bucle).
-      if (!res.ok) { lastErr = 'HTTP ' + res.status; continue; }
-      data = await res.json();
-    } catch (e) { lastErr = e.message; continue; }
+    const r = await orsAvoidCall(a, b, circles);
+    if (r.route) return { route: r.route, intentat, inevitables };
+    lastErr = r.error;
+  }
 
-    const feat = data && data.features && data.features[0];
-    const geom = feat && feat.geometry;
-    if (!geom || geom.type !== 'LineString' || !geom.coordinates || geom.coordinates.length < 2) {
-      lastErr = 'resposta sense ruta'; continue;
+  // Si evitar les rondes ha fet impossible la ruta, un últim intent només amb
+  // càmeres, perquè almenys els radars se segueixin esquivant.
+  if (rondaCircles.length && corredor.length) {
+    const evitables = corredor.filter((c) => distExtrem(c) > CAM_ORS_EXTREM_STEPS_M[0]);
+    if (evitables.length) {
+      const r = await orsAvoidCall(a, b, evitables.map((c) => [c.lon, c.lat, CAMERA_AVOID_RADI_M]));
+      if (r.route) return { route: r.route, intentat: true, inevitables, rondaFallida: true };
+      lastErr = r.error;
     }
-    const summary = (feat.properties && feat.properties.summary) || {};
-    const route = evaluateRoute({ geometry: geom, distance: summary.distance || 0, duration: summary.duration || 0 });
-    return { route, intentat, inevitables };
   }
   return { route: null, intentat, inevitables, error: lastErr };
 }
@@ -2372,7 +2429,7 @@ routeForm.addEventListener('submit', async (ev) => {
       const abans = chosen.nearCameras.length;
       if (CAMERA_AVOID_ENDPOINT) {
         setStatus('Buscant una ruta que eviti els punts de càmera coneguts...');
-        const ors = await routeAvoidingCamerasORS(a, b, chosen);
+        const ors = await routeAvoidingCamerasORS(a, b, chosen, originInside || destInside);
         if (ors.route && ors.route.nearCameras.length < abans) {
           camerasAvoided = abans - ors.route.nearCameras.length;
           chosen = ors.route;
@@ -2435,7 +2492,7 @@ Promise.all([loadZBE(), loadRondes(), loadCameras()])
 // sw.js. Es mostra a "Llegenda i dades" perquè, quan una cosa no funciona com
 // s'espera, es pugui saber d'un cop d'ull si el que s'està executant és la
 // versió nova o una còpia guardada del service worker.
-const APP_VERSION = '2026-12-23 · v17';
+const APP_VERSION = '2026-12-23 · v18';
 document.getElementById('appVersion').textContent = APP_VERSION;
 
 // Registre del service worker: només té sentit servit per http(s)/localhost;
