@@ -15,7 +15,11 @@
 //   2. wrangler deploy
 //   3. posa la URL resultant a CAMERA_AVOID_ENDPOINT dins ZBE_CRE.html
 
-const ORS_URL = 'https://api.openrouteservice.org/v2/directions/driving-car/geojson';
+// openrouteservice va deprecar api.openrouteservice.org (fora de servei des del
+// 2026-11-24, HTTP 410) en favor de api.heigit.org. Camí nou verificat:
+// /openrouteservice/v2/directions/... amb la mateixa autenticació (clau al
+// capçal Authorization) i el mateix format de petició/resposta.
+const ORS_URL = 'https://api.heigit.org/openrouteservice/v2/directions/driving-car/geojson';
 
 // Requadre ampli de Catalunya: rebutja peticions de fora, perquè el proxy no
 // es pugui fer servir per gastar la teva quota d'ORS rutejant per tot el món.
