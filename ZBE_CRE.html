@@ -1022,7 +1022,12 @@ window.EMBEDDED_RONDES = {"_avis":"Geometria de les rondes B-10 (Litoral) i B-20
 const CAMERA_AVOID_ENDPOINT = (typeof window !== 'undefined' && window.CAMERA_AVOID_ENDPOINT) || 'https://zbe-routing.oscarbellosido.workers.dev';
 // Radi del cercle que es prohibeix al voltant de cada càmera. Una mica menys
 // que el llindar de "a prop" (40 m) perquè la ruta resultant en quedi fora.
-const CAMERA_AVOID_RADI_M = 35;
+// Radi que es prohibeix al voltant de cada càmera. Ha de ser més gran que
+// CAMERA_RADI_M (el llindar amb què després comptem "passa a prop", 40 m):
+// si fos més petit, un radar que ORS sí que ha evitat encara comptaria com
+// passat. El marge extra absorbeix l'arrodoniment del polígon i l'ajust de
+// la ruta a la calçada per part d'ORS.
+const CAMERA_AVOID_RADI_M = 60;
 // Amplada del corredor al voltant de la recta origen-destí dins la qual es
 // tenen en compte les càmeres a evitar (prou ampli per a voltes generoses).
 const CAMERA_AVOID_CORREDOR_M = 5000;
@@ -1742,58 +1747,62 @@ function cameraAtEndpoint(cam, a, b) {
 //
 // Torna { route, intentat, inevitables, error } amb la mateixa forma que
 // findRouteAvoidingCameras, perquè el gestor les pugui tractar igual.
+// Escalat d'exclusió d'extrems: primer s'intenta evitar-ho TOT (només es
+// descarten els radars a 40 m o menys de l'origen/destí, que són inevitables
+// perquè la ruta hi ha de començar o acabar). Si ORS no troba cap ruta
+// (algun radar a prop d'un extrem tanca el pas), es reintenta excloent-ne
+// més, fins que en surti una. Així s'eviten tants radars com físicament es pot.
+const CAM_ORS_EXTREM_STEPS_M = [40, 120, 250, 500];
+
 async function routeAvoidingCamerasORS(a, b, start) {
-  // Només s'envien a ORS les càmeres del corredor del trajecte (fins a
-  // CAMERA_AVOID_CORREDOR_M de la recta origen-destí). Enviar-les totes (131)
-  // infla la petició d'avoid_polygons i pot topar amb els límits d'ORS; les
-  // que queden lluny del camí no caldria evitar-les de tota manera.
+  // Càmeres del corredor del trajecte (fins a CAMERA_AVOID_CORREDOR_M de la
+  // recta origen-destí). Enviar-les totes inflaria la petició d'avoid_polygons.
   const segment = turf.lineString([[a.lon, a.lat], [b.lon, b.lat]]);
-  const evitables = [], inevitables = [];
-  for (const c of cameras) {
-    if (cameraAtEndpoint(c, a, b)) {
-      if (!inevitables.some((x) => x.name === c.name)) inevitables.push(c);
-      continue;
-    }
-    const d = turf.pointToLineDistance(turf.point([c.lon, c.lat]), segment, { units: 'meters' });
-    if (d <= CAMERA_AVOID_CORREDOR_M) evitables.push(c);
-  }
-  if (!evitables.length) return { route: null, intentat: false, inevitables };
+  const corredor = cameras.filter((c) =>
+    turf.pointToLineDistance(turf.point([c.lon, c.lat]), segment, { units: 'meters' }) <= CAMERA_AVOID_CORREDOR_M);
+  if (!corredor.length) return { route: null, intentat: false, inevitables: [] };
 
-  let data;
-  try {
-    const res = await fetch(CAMERA_AVOID_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        start: [a.lon, a.lat],
-        end: [b.lon, b.lat],
-        avoid_circles: evitables.map((c) => [c.lon, c.lat, CAMERA_AVOID_RADI_M]),
-      }),
-    });
-    if (!res.ok) {
-      // ORS no ha trobat cap ruta possible evitant totes les càmeres, o hi ha
-      // hagut un error de servei: es reporta perquè el gestor pugui fer
-      // fallback al mètode antic o avisar.
-      return { route: null, intentat: true, inevitables, error: 'HTTP ' + res.status };
-    }
-    data = await res.json();
-  } catch (e) {
-    return { route: null, intentat: true, inevitables, error: e.message };
-  }
+  const distExtrem = (c) => Math.min(
+    metersBetween([c.lon, c.lat], [a.lon, a.lat]),
+    metersBetween([c.lon, c.lat], [b.lon, b.lat]));
 
-  // Resposta GeoJSON d'ORS: la ruta és a features[0].
-  const feat = data && data.features && data.features[0];
-  const geom = feat && feat.geometry;
-  if (!geom || geom.type !== 'LineString' || !geom.coordinates || geom.coordinates.length < 2) {
-    return { route: null, intentat: true, inevitables, error: 'resposta sense ruta' };
+  let intentat = false, inevitables = [], lastErr = null;
+  for (const extrem of CAM_ORS_EXTREM_STEPS_M) {
+    const evitables = [], inev = [];
+    for (const c of corredor) {
+      if (distExtrem(c) <= extrem) { if (!inev.some((x) => x.name === c.name)) inev.push(c); }
+      else evitables.push(c);
+    }
+    inevitables = inev;
+    if (!evitables.length) return { route: null, intentat, inevitables };
+    intentat = true;
+    let data;
+    try {
+      const res = await fetch(CAMERA_AVOID_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          start: [a.lon, a.lat],
+          end: [b.lon, b.lat],
+          avoid_circles: evitables.map((c) => [c.lon, c.lat, CAMERA_AVOID_RADI_M]),
+        }),
+      });
+      // !ok: sovint ORS no troba ruta perquè un radar a prop d'un extrem tanca
+      // el pas. Es reintenta excloent-ne més (el pas següent del bucle).
+      if (!res.ok) { lastErr = 'HTTP ' + res.status; continue; }
+      data = await res.json();
+    } catch (e) { lastErr = e.message; continue; }
+
+    const feat = data && data.features && data.features[0];
+    const geom = feat && feat.geometry;
+    if (!geom || geom.type !== 'LineString' || !geom.coordinates || geom.coordinates.length < 2) {
+      lastErr = 'resposta sense ruta'; continue;
+    }
+    const summary = (feat.properties && feat.properties.summary) || {};
+    const route = evaluateRoute({ geometry: geom, distance: summary.distance || 0, duration: summary.duration || 0 });
+    return { route, intentat, inevitables };
   }
-  const summary = (feat.properties && feat.properties.summary) || {};
-  const route = evaluateRoute({
-    geometry: geom,
-    distance: summary.distance || 0,
-    duration: summary.duration || 0,
-  });
-  return { route, intentat: true, inevitables };
+  return { route: null, intentat, inevitables, error: lastErr };
 }
 
 // Torna { route, intentat, inevitables }: la ruta millorada (o null si no
@@ -2426,7 +2435,7 @@ Promise.all([loadZBE(), loadRondes(), loadCameras()])
 // sw.js. Es mostra a "Llegenda i dades" perquè, quan una cosa no funciona com
 // s'espera, es pugui saber d'un cop d'ull si el que s'està executant és la
 // versió nova o una còpia guardada del service worker.
-const APP_VERSION = '2026-12-19 · v16';
+const APP_VERSION = '2026-12-23 · v17';
 document.getElementById('appVersion').textContent = APP_VERSION;
 
 // Registre del service worker: només té sentit servit per http(s)/localhost;
