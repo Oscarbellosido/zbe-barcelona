@@ -1,7 +1,7 @@
-// Service worker mínim: només desa en caché l'"app shell" (l'HTML, el
-// manifest i les icones) perquè es pugui instal·lar i obrir sense connexió.
-// Tot el que no sigui d'aquesta llista (Nominatim, OSRM, tiles de mapa,
-// Leaflet/Turf per CDN) es deixa passar directament a la xarxa, sense
+// Service worker mínim: només desa en caché l'"app shell" (l'HTML, les
+// biblioteques de lib/, el manifest i les icones) perquè es pugui instal·lar i
+// obrir sense connexió. Tot el que no sigui d'aquesta llista (Nominatim, OSRM,
+// tiles de mapa) es deixa passar directament a la xarxa, sense
 // interceptar-ho, perquè les rutes i adreces sempre siguin en directe.
 //
 // Estratègia "network-first": sempre intenta la xarxa abans que la caché,
@@ -9,9 +9,12 @@
 // només s'usa com a reserva quan no hi ha connexió. Puja CACHE_NAME (v2, v3...)
 // si mai cal forçar que tothom refresqui la caché de cop.
 
-const CACHE_NAME = 'zbe-cre-v19';
+const CACHE_NAME = 'zbe-cre-v20';
 const APP_SHELL = [
   './ZBE_CRE.html',
+  './lib/leaflet-1.9.4/leaflet.css',
+  './lib/leaflet-1.9.4/leaflet.js',
+  './lib/turf-6.5.0/turf.min.js',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -44,6 +47,12 @@ self.addEventListener('fetch', (event) => {
   const isAppShell = url.origin === self.location.origin &&
     APP_SHELL.some((p) => url.pathname.endsWith(p.replace('./', '/')));
   if (!isAppShell) return;
+  // Les biblioteques no canvien mai (la versió és al nom de la carpeta):
+  // primer la còpia desada, i així no es tornen a baixar a cada obertura.
+  if (url.pathname.includes('/lib/')) {
+    event.respondWith(caches.match(event.request).then((res) => res || fetch(event.request)));
+    return;
+  }
   // GitHub Pages envia Cache-Control: max-age=600, així que un fetch normal
   // pot tornar una còpia de la memòria cau HTTP del navegador encara que
   // aquí forcem "xarxa primer". { cache: 'reload' } salta aquesta memòria
